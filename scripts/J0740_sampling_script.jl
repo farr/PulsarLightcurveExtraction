@@ -6,7 +6,7 @@ let s = ArgParseSettings(description="Sample the J0740 pulsar lightcurve model."
         "--n-spec"
             help = "Number of spectral bins"
             arg_type = Int
-            default = 8
+            default = 12
         "--n-segments"
             help = "Number of segments to use (default: all)"
             arg_type = Int
@@ -14,7 +14,7 @@ let s = ArgParseSettings(description="Sample the J0740 pulsar lightcurve model."
         "--n-fourier"
             help = "Number of Fourier terms"
             arg_type = Int
-            default = 4
+            default = 6
         "--fractional-variability"
             help = "Fractional variability in the lightcurve"
             arg_type = Float64
