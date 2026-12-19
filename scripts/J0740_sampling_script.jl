@@ -196,11 +196,21 @@ end
 # split across many restarts adapts identically to one run uninterrupted; only draws
 # from sampling iterations (state.i > n_adapts) are kept, since warmup draws are
 # discarded downstream anyway.
-@everywhere function run_chain(model, kernel, n_adapts, n_total, checkpoint_file, checkpoint_every, init_params, progress_channel=nothing)
+#
+# Each checkpoint is stamped with `signature`, which identifies the model version and its
+# dimensions (see `checkpoint_signature` below).  Resuming from a checkpoint written by a
+# different model, or with different dimensions, is refused with a clear error rather
+# than failing obscurely inside the sampler (the parameter vectors would not line up).
+@everywhere function run_chain(model, kernel, n_adapts, n_total, checkpoint_file, checkpoint_every, init_params, signature, progress_channel=nothing)
     rng = Random.default_rng()
 
     if checkpoint_file !== nothing && isfile(checkpoint_file)
-        iter, saved_n_adapts, saved_n_total, state, draws = deserialize(checkpoint_file)
+        saved = deserialize(checkpoint_file)
+        if !(saved isa Tuple && length(saved) == 6 && saved[1] isa NamedTuple && haskey(saved[1], :model))
+            error("Checkpoint file $(checkpoint_file) predates model-signature stamping (it was written by an earlier version of the model) and cannot be resumed; use a new --checkpoint path.")
+        end
+        saved_signature, iter, saved_n_adapts, saved_n_total, state, draws = saved
+        saved_signature == signature || error("Checkpoint file $(checkpoint_file) was written for $(saved_signature), but this run is $(signature); use a new --checkpoint path (or matching arguments).")
         @assert state.state.i == iter "Checkpoint file $(checkpoint_file) is corrupt: state.state.i ($(state.state.i)) != saved iteration ($(iter))"
         @assert (saved_n_adapts, saved_n_total) == (n_adapts, n_total) "Checkpoint file $(checkpoint_file) was written with n_adapts=$(saved_n_adapts), n_total=$(saved_n_total), but this run requested n_adapts=$(n_adapts), n_total=$(n_total); --n-mcmc (and --checkpoint) must match the original run."
         @info "Resuming chain from checkpoint $(checkpoint_file) at iteration $(iter)/$(n_total)"
@@ -210,7 +220,7 @@ end
         iter = state.state.i
         draws = iter > n_adapts ? [t] : typeof(t)[]
         if checkpoint_file !== nothing
-            atomic_serialize(checkpoint_file, (iter, n_adapts, n_total, state, draws))
+            atomic_serialize(checkpoint_file, (signature, iter, n_adapts, n_total, state, draws))
         end
         progress_channel !== nothing && put!(progress_channel, iter)
     end
@@ -224,7 +234,7 @@ end
         progress_channel !== nothing && put!(progress_channel, 1)
         if iter % checkpoint_every == 0 || iter == n_total
             if checkpoint_file !== nothing
-                atomic_serialize(checkpoint_file, (iter, n_adapts, n_total, state, draws))
+                atomic_serialize(checkpoint_file, (signature, iter, n_adapts, n_total, state, draws))
             end
         end
     end
@@ -346,7 +356,19 @@ log_bg_fisher = Matrix{Float64}[]
     push!(log_bg_fisher, fisher)
 end
 
+## Event-major design matrices for the model (one column per event; see
+## PulsarLightcurveExtraction.event_major).  The spectral design matrices are built from
+## Float32 ARF/RMF data, so Float32 storage is lossless and halves their memory traffic.
+## (Done after the Fisher estimation above, which uses the row-per-event layout.)
+cm = event_major(cm)
+sm = event_major(sm)
+fg_spectral_design_matrix = event_major(fg_spectral_design_matrix, Float32)
+bg_spectral_design_matrix = event_major(bg_spectral_design_matrix, Float32)
+
 ## Set up the model
+# Identifies the model version and dimensions in checkpoint files (see run_chain).  Bump
+# `model` whenever the model's parameterization changes.
+checkpoint_signature = (model="pulsed-only-fg-v1", n_spec=n_spec, n_fourier=n_fourier, n_segments=n_segments, pi_min=pi_min, pi_max=pi_max)
 model = PulsarLightcurveExtraction.spec_fourier_model(cm, sm, fg_spectral_design_matrix, bg_spectral_design_matrix, event_segment_indices, fg_exposure, bg_exposure, log_bg_mle, log_bg_fisher, fractional_variability)
 
 ## Set up the autodiff
@@ -397,7 +419,8 @@ elseif init_chain_path !== nothing
     init_trace = from_netcdf(init_chain_path)
     init_post = init_trace.posterior
 
-    @assert size(init_post.dlog_total_counts, :spec) == n_spec "Init-chain file $(init_chain_path) has $(size(init_post.dlog_total_counts, :spec)) spectral bins, but this run uses --n-spec=$(n_spec)."
+    @assert size(init_post.mu_log_bg, :spec) == n_spec "Init-chain file $(init_chain_path) has $(size(init_post.mu_log_bg, :spec)) spectral bins, but this run uses --n-spec=$(n_spec)."
+    @assert size(init_post.dfg_coeffs_cos, :fourier) == n_fourier "Init-chain file $(init_chain_path) has $(size(init_post.dfg_coeffs_cos, :fourier)) Fourier modes, but this run uses --n-fourier=$(n_fourier)."
     @assert size(init_post.log_bg_raw, :segment) == n_segments "Init-chain file $(init_chain_path) has $(size(init_post.log_bg_raw, :segment)) segments, but this run uses $(n_segments) segments."
 
     # cholesky_corr_log_bg is LKJCholesky-distributed, so DynamicPPL/ArviZ store only its
@@ -405,9 +428,15 @@ elseif init_chain_path !== nothing
     # strict upper triangle, which was never a named variable to begin with, comes back
     # from NetCDF as NaN and must be zeroed before reassembling a `Cholesky` object.
     cholesky_L_sym = Symbol("cholesky_corr_log_bg.L")
+    #
+    # Traces from the earlier constant-foreground model also work here: their
+    # `mu_log_bg` (a derived quantity there, a sampled one now) seeds the background
+    # population mean, and their extra variables (`dlog_total_counts`,
+    # `log_fg_coeff_const`) are simply ignored.  The old background population excluded
+    # the constant foreground, so such starting points sit somewhat below the new
+    # background level; warmup moves them.
     params_at(ci, di) = (
-        dlog_total_counts=Array(init_post.dlog_total_counts[draw=di, chain=ci]),
-        log_fg_coeff_const=Array(init_post.log_fg_coeff_const[draw=di, chain=ci]),
+        mu_log_bg=Array(init_post.mu_log_bg[draw=di, chain=ci]),
         sigma_log_bg=Array(init_post.sigma_log_bg[draw=di, chain=ci]),
         cholesky_corr_log_bg=Cholesky(Matrix(LowerTriangular(replace(Array(init_post[cholesky_L_sym][draw=di, chain=ci]), NaN => 0.0))), :L, 0),
         log_bg_raw=Array(init_post.log_bg_raw[draw=di, chain=ci]),
@@ -420,8 +449,8 @@ elseif init_chain_path !== nothing
         dfg_coeffs_sin=Array(init_post.dfg_coeffs_sin[draw=di, chain=ci]),
     )
 
-    n_avail_chain = size(init_post.dlog_total_counts, :chain)
-    n_avail_draw = size(init_post.dlog_total_counts, :draw)
+    n_avail_chain = size(init_post.mu_log_bg, :chain)
+    n_avail_draw = size(init_post.mu_log_bg, :draw)
     all_idx = vec(collect(Iterators.product(1:n_avail_chain, 1:n_avail_draw)))
 
     if length(all_idx) >= n_chain
@@ -438,7 +467,7 @@ elseif init_chain_path !== nothing
     # with metric_diag/DiagEuclideanMetric. We build a second model instance with
     # linking_only=true (see PulsarLightcurveExtraction.spec_fourier_model) so that this
     # per-draw evaluation skips the per-segment Cholesky solves and the per-event
-    # `compute_r` sum — neither of which affects any `~`-statement's value or ordering,
+    # `rate_loglike` sum — neither of which affects any `~`-statement's value or ordering,
     # they only contribute log-density terms we don't need here. Without this, each draw
     # would cost as much as a full NUTS log-density evaluation, making this loop as
     # expensive as re-running a large chunk of the original sampling run.
@@ -585,10 +614,10 @@ results = nothing
     end
     @async try
         global results = if n_chain == 1
-            [run_chain(model, kernel, n_warmup, n_total, checkpoint_paths[1], checkpoint_every, init_params_per_chain[1], progress_channel)]
+            [run_chain(model, kernel, n_warmup, n_total, checkpoint_paths[1], checkpoint_every, init_params_per_chain[1], checkpoint_signature, progress_channel)]
         else
             pmap(
-                (cp, ip) -> run_chain(model, kernel, n_warmup, n_total, cp, checkpoint_every, ip, progress_channel),
+                (cp, ip) -> run_chain(model, kernel, n_warmup, n_total, cp, checkpoint_every, ip, checkpoint_signature, progress_channel),
                 checkpoint_paths,
                 init_params_per_chain,
             )
@@ -608,16 +637,12 @@ sampling_chains = AbstractMCMC.chainsstack([
 ## Package it up
 trace = from_mcmcchains(sampling_chains;
     dims=Dict(
-        :dlog_total_counts => (:spec,),
-        :log_total_counts => (:spec,),
         :mu_log_bg => (:spec,),
         :mu_bg => (:spec,),
         :sigma_log_bg => (:spec,),
         :cholesky_corr_log_bg => (:spec, :spec2),
         :cholesky_cov_log_bg => (:spec, :spec2),
         :cov_log_bg => (:spec, :spec2),
-        :log_fg_coeff_const => (:spec,),
-        :fg_coeff_const => (:spec,),
         :log_bg_raw => (:spec, :segment),
         :log_bg => (:spec, :segment),
         :bg => (:spec, :segment),

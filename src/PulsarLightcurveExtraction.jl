@@ -29,6 +29,8 @@ export spectral_design_matrices
 export foreground_background_exposure
 export phase_histogram_rates
 export spec_fourier_model
+export event_major
+export rate_loglike
 export husl_wheel
 export traceplot
 export median_and_bands
@@ -294,122 +296,68 @@ function phase_histogram_rates(phases, exposure_time)
 end
 
 raw"""
-    spec_fourier_model(design_matrix, event_segment_indices, event_spectral_indices, event_sensitive_areas, segment_Ts, energy_bin_exposure, est_log_bg, est_log_bg_uncert, fg_scale)
+    spec_fourier_model(cos_design_matrix, sin_design_matrix, fg_spectral_design_matrix, bg_spectral_design_matrix, event_segment_indices, fg_exposure, bg_exposure, mle_log_bgs, fisher_log_bgs, fractional_variability; linking_only=false)
 
-WARNING: this docstring is out of date and needs updating!!
-A spectral-photometric model for a pulsar phasecurve with a varying background.
+A spectral-photometric model for a pulsar's *pulsed* emission on top of a background
+that varies between observing segments.
 
-The background is modeled as a constant rate of detected photons in each
-observing segment (observations are segmented according to discrete observing
-intervals on the ISS).  The foreground is modeled as a linear combination of the
-basis functions that comprise the columns of the design matrix.  Both background
-and foreground are also decomposed spectrally, by probability-per-energy-bin
-(the background is assumed to be spectrally constant---not a good assumption,
-but it likely doesn't matter much for the fit, and makes things a lot
-easier---while each foreground Fourier component gets its own spectral
-decomposition). So, in segment ``i``, the background detection rate in energy
-bin ``j`` is given by 
+The Poisson intensity for a photon arriving in segment ``s`` at rotational phase
+``\phi`` with PI channel ``c`` is
 
-``\frac{\mathrm{d} N}{\mathrm{d} t} = B_i p^{\mathrm{bg}}_j``
+``\lambda = \sum_i R^\mathrm{bg}_{ci} B_{is} + \sum_i R^\mathrm{fg}_{ci} \sum_k \left[ C_{ik} \cos(2\pi k \phi) + S_{ik} \sin(2\pi k \phi) \right]``
 
-for all photons that arrive in segment ``i``.  The foreground detection rate
-varies by photon arrival phase relative to the radio pulse of the neutron star,
-and is given at the arrival time of photon ``i`` by 
+where ``i`` runs over spectral B-spline basis elements.  ``R^\mathrm{fg}`` folds each
+basis element through the ARF and RMF (`fg_spectral_design_matrix`), and ``R^\mathrm{bg}``
+through the RMF only (`bg_spectral_design_matrix`).
 
-``\frac{\mathrm{d} N}{\mathrm{d} t_i} = \mathrm{Area}_i \left( A_\mathrm{const}
-p^{\mathrm{fg},\mathrm{const}}_j + \sum_{k} M_{ik} A_k p^{\mathrm{fg},k}_j
-\right) ``
+All four design matrices are *event-major*, one column per event: the spectral ones are
+`(n_spec, n_events)` and the cos/sin ones `(n_fourier, n_events)`.  Convert from the
+row-per-event matrices of `spectral_design_matrices`/`cos_sin_matrices` with
+`event_major` (`Float32` is fine, and faster, for the spectral ones).  The per-event
+log-rate sum is computed by `rate_loglike` in one fused pass.
 
-for basis function coefficients ``A_k`` plus a constant term,
-``A_\mathrm{const}``.  ``\mathrm{Area}_i`` is the effective area for the arrival
-of the ``i``th photon.  
+* **Foreground** is *only* the phase-variable (pulsed) part: Fourier coefficients
+  ``C_{ik}, S_{ik}`` (`fg_coeffs_cos/sin`, in cts s⁻¹ cm⁻² keV⁻¹ per basis element).
+  These are iid ``N(0, \sigma_k^2)`` within mode ``k``, with a per-mode scale
+  `sigma_fg[k] = fractional_variability * est_fg_rate * dsigma_fg[k]` and
+  `dsigma_fg[k] ~ HalfNormal(1)`.
+* **Background** is *everything constant in phase*: instrumental and particle
+  background, diffuse sky, field sources, and the pulsar's own unpulsed flux.  (NICER
+  alone cannot separate the star's unpulsed flux from the rest.)  The per-segment
+  coefficients ``B_{is}`` (`bg`) have a multivariate log-normal population,
+  ``\log B_{\cdot s} \sim N(\mu, \Sigma)``, with `mu_log_bg`, `sigma_log_bg` and an
+  `LKJCholesky(2)` correlation.
 
-The model assumes that the basis functions integrate to zero over the pulsar
-phase (as would be expected for a Fourier decomposition, for example).  The
-`energy_bin_exposure` is the time-and-mean-area associated with each energy bin
-to compute the expected number of counts from the constant term in the
-foreground; so that the total expected photon count over all segments is given
-by 
+Because the Fourier terms integrate to zero over the many rotations in each segment, the
+expected count total is ``\sum_{is} B_{is} E^\mathrm{bg}_{is}`` (`bg_exposure`), and
+the per-segment MLE and Fisher information for the log background (`mle_log_bgs`,
+`fisher_log_bgs`, computed treating all counts in a segment as background) apply
+directly.  They are used only to *parameterize* the per-segment backgrounds
+(`log_bg = log_bg_hat + chol(S) * log_bg_raw`, combining the Fisher information and the
+population prior), not as an extra likelihood term.  The posterior is the exact unbinned
+Poisson likelihood.
 
-``N_\mathrm{exp} = \sum_i B_i T_i + A_\mathrm{const} \sum_j
-p^{\mathrm{fg},\mathrm{const}}_j E_j``
+`fg_exposure` is used only to set the reference scale `est_fg_rate` of the pulsed
+coefficient prior.
 
-with ``T_i`` the observing time of segment ``i``, and ``E_j`` the exposure for
-energy bin ``j``.  The model fits the background count rates ``B_i``, the
-foreground basis function coefficients ``A_k``, and the foreground and
-background spectra ``p^{\mathrm{bg}/\mathrm{fg}}_j`` as parameters.  The fit is
-performed using a hierarchical model with partial pooling (sometimes also called
-a "random effects" model in a regression context), where the background rates
-``B_i`` are given a normal prior with a mean and s.d. that are, in turn,
-parameters; and the foreground basis function coefficients ``A_k`` are given a
-zero-mean normal prior with a s.d. that is, in turn, a model parameter (zero
-mean because we imagine that the design matrix columns are the sin and cos
-components of a Fourier basis, and we want an isotropic prior in phase).
-Allowing the mean and s.d. of these priors to be parameters lets the model learn
-the typical background and the dispersion of the background and foreground
-coefficients and use this information to inform the estimates of the set of
-coefficients collectively.
-
-The phase-varying parts of the model are encoded in the `design_matrix` which
-should have shape `n_photons, n_components`, where `n_components` is the number
-of basis functions used to model the phase curve (e.g., Fourier components; see
-`cos_sin_matrices` above).  If the design matrix incorporates the sensitive area
-of the detector for each photon (e.g. by multiplying the corresponding row by
-the effective area at the PI energy for that photon), then the foreground
-coefficients will be in units of counts per square cm per second, and the
-`fg_scale` parameter should be set according to the typical amount of foreground
-that is reasonable in those units.
-
-`event_segment_indices` gives the background segment in which each photon falls.
-
-`event_spectral_indices` gives the energy bin in which each photon falls.
-
-`segment_Ts` gives the total observing time for each segment.
-
-`est_log_bg` and `est_log_bg_uncert` are estimates of the log-rate of the
-background and the associated uncertainty in each segment.  Since for many
-segments the background count rate is very high, the ``B_i`` parameters are very
-precisely measured; these estimates are used to help guide the sampler to the
-narrow peak of the posterior density and help it to more efficiently explore in
-this tightly-constrained region.  See `estimate_log_bg` above to produce these
-quantities.
-
-`est_bg_spec` and `est_bg_spec_uncert` function similarly for the background
-spectrum, which is also extremely well-determined (by many thousands of counts
-per bin); see `estimate_bg_spec` above to produce these quantities.
-
-`mu_log_fg_const` and `sigma_log_fg_const` are used to set a prior on the
-constant part of the foreground, and should be estimates of the expected log
-counts per square cm per second in the constant part of the foreground, and the
-uncertainty on that estimate.  This is used to help guide the sampler to the
-region of parameter space where the foreground is reasonably consistent with the
-data, which can help it to more efficiently explore the posterior density.
-
-`fg_scale` is used to set a prior on the foreground dispersion parameter,
-`sigma_fg` (if, for example, the design matrix carries units of effective area,
-with sin and cos modulations according to a Fourier basis, then the ``A_k`` have
-units of counts per time per area, and `fg_scale` should be set according to the
-typical amount of foreground that is reasonable).
-
-The model that is returned is suitable for sampling with Turing.jl samplers.
-
-`linking_only`, if set to `true`, skips every computation that only ever
-contributes a log-density term (the per-segment background Cholesky solves and
-the per-event `compute_r` sum) without affecting the value or distribution of
-any sampled site. This leaves the set, order, and distributions of all `~`
-statements unchanged (so e.g. `DynamicPPL.LogDensityFunction(model, ...,
-LinkAll())` still produces a correctly-ordered unconstrained vector) while
-making a single model evaluation dramatically cheaper -- useful for recovering
-just the unconstraining transform of an already-known parameter draw.
+`linking_only`, if set to `true`, skips every computation that only ever contributes a
+log-density term (the per-segment background Cholesky solves and the per-event
+`rate_loglike` sum) without affecting the value or distribution of any sampled site.  This
+leaves the set, order and distributions of all `~` statements unchanged (so, for example,
+`DynamicPPL.LogDensityFunction(model, ..., LinkAll())` still produces a correctly-ordered
+unconstrained vector) while making a single model evaluation dramatically cheaper.  That is
+useful for recovering just the unconstraining transform of an already-known parameter
+draw.
 """
 
 @model function spec_fourier_model(cos_design_matrix, sin_design_matrix, fg_spectral_design_matrix, bg_spectral_design_matrix, event_segment_indices, fg_exposure, bg_exposure, mle_log_bgs, fisher_log_bgs, fractional_variability; linking_only::Bool=false)
-    n_counts, n_fourier = size(cos_design_matrix)
+    # Design matrices are *event-major*: one column per event (see `event_major`).
+    n_fourier, n_counts = size(cos_design_matrix)
     n_spec, n_seg = size(bg_exposure)
 
-    @assert size(sin_design_matrix) == (n_counts, n_fourier) "Sine design matrix must have size n_counts, n_fourier."
-    @assert size(fg_spectral_design_matrix) == (n_counts, n_spec) "Foreground spectral design matrix must have size n_counts, n_spec."
-    @assert size(bg_spectral_design_matrix) == (n_counts, n_spec) "Background spectral design matrix must have size n_counts, n_spec."
+    @assert size(sin_design_matrix) == (n_fourier, n_counts) "Sine design matrix must have size n_fourier, n_counts (event-major; see `event_major`)."
+    @assert size(fg_spectral_design_matrix) == (n_spec, n_counts) "Foreground spectral design matrix must have size n_spec, n_counts (event-major; see `event_major`)."
+    @assert size(bg_spectral_design_matrix) == (n_spec, n_counts) "Background spectral design matrix must have size n_spec, n_counts (event-major; see `event_major`)."
     @assert size(event_segment_indices) == (n_counts,) "Event segment indices must have size n_counts."
     @assert size(fg_exposure) == (n_spec, n_seg) "Foreground exposure must have size n_spec, n_seg."
 
@@ -418,36 +366,20 @@ just the unconstraining transform of an already-known parameter draw.
     total_bg_exposure = sum(bg_exposure_spec)
     total_fg_exposure = sum(fg_exposure_spec)
 
-    est_bg_rate = 0.5 * n_counts / total_bg_exposure
-    est_fg_rate = 0.5 * n_counts / total_fg_exposure
-
+    # Everything that is constant in rotational phase is background, so all counts are
+    # (to an excellent approximation) background counts.
+    est_bg_rate = n_counts / total_bg_exposure
     log_est_bg_rate = log(est_bg_rate)
-    log_est_fg_rate = log(est_fg_rate)
 
-    # log_total_counts = log(exp(log_fg_const)*fg_exposure + exp(mu_log_bg)*bg_exposure) 
-    #
-    # => An estimate of the total number of counts attributable to each spectral
-    # bin.  This parameter gets well-constrained with a lot of data, while the
-    # fg/mu_log_bg parameters exhibit a funnel geometry that makes the sampler
-    # struggle
-    dlog_total_counts = Vector{Float64}(undef, n_spec)
-    log_total_counts = Vector{Float64}(undef, n_spec)
-    for i in eachindex(log_total_counts)
-        log_est_ct = logaddexp(log_est_bg_rate + log(bg_exposure_spec[i]), log_est_fg_rate + log(fg_exposure_spec[i]))
-        dlog_total_counts[i] ~ Turing.Flat() # Prior will be put on later
-        log_total_counts[i] := log_est_ct + dlog_total_counts[i] / exp(log_est_ct / 2) # No Jacobian needed, since transformation is data-dependent
-    end
-
-    log_fg_coeff_const = Vector{Float64}(undef, n_spec)
-    for i in eachindex(log_fg_coeff_const)
-        log_fg_coeff_const[i] ~ truncated(Normal(log_est_fg_rate, 4), nothing, log_total_counts[i] - log(fg_exposure_spec[i]))
-    end
-    fg_coeff_const := exp.(log_fg_coeff_const)
+    # Reference foreground-coefficient scale, used only to set the scale of the prior on
+    # the pulsed (Fourier) coefficients below.  Defined exactly as in the earlier
+    # constant-foreground model (half the counts over the foreground exposure) so that the
+    # pulsed-coefficient prior is unchanged and fits can be compared directly.
+    est_fg_rate = 0.5 * n_counts / total_fg_exposure
 
     mu_log_bg = Vector{Float64}(undef, n_spec)
     for i in eachindex(mu_log_bg)
-        mu_log_bg[i] := logdiffexp(log_total_counts[i] - log(fg_exposure_spec[i]), log_fg_coeff_const[i]) + log(fg_exposure_spec[i]) - log(bg_exposure_spec[i])
-        Turing.@addlogprob! logpdf(Normal(log_est_bg_rate, 4), mu_log_bg[i]) + log_total_counts[i] - mu_log_bg[i] # logpdf(mu_log_bg) + log(Jacobian(mu_log_bg -> log_total_counts))
+        mu_log_bg[i] ~ Normal(log_est_bg_rate, 4)
     end
     mu_bg := exp.(mu_log_bg)
 
@@ -479,10 +411,10 @@ just the unconstraining transform of an already-known parameter draw.
     # `log_bg_raw[i, j] ~ Turing.Flat()`, other than that Flat() sampling statement itself,
     # only ever feeds into `@addlogprob!` (log-likelihood) terms or into `bg`/`log_bg`,
     # which are themselves only consumed later by more `@addlogprob!` terms (via
-    # `compute_r`/`ex_cts`) -- never by the distribution of any later `~`-statement. So
+    # `rate_loglike`/`ex_cts`) -- never by the distribution of any later `~`-statement. So
     # when `linking_only` is set (used to cheaply recover just the unconstraining
     # transform of a parameter draw, e.g. to seed a NUTS mass matrix from a saved chain),
-    # all of that per-segment Cholesky work and the final `compute_r` sum over every event
+    # all of that per-segment Cholesky work and the final `rate_loglike` sum over every event
     # can be skipped entirely without changing the set, distributions, or order of any
     # `~`-statement -- only the accompanying log-density terms are omitted.
     log_bg_dist = linking_only ? nothing : MvNormal(mu_log_bg, PDMat(Cholesky(cholesky_cov_log_bg, :L, 0)))
@@ -495,41 +427,12 @@ just the unconstraining transform of an already-known parameter draw.
 
         linking_only && continue
 
-        # An issue that we face is that the Fisher and MLE was computed assuming
-        # that the total counts are *all* attributable to the background; but we
-        # now have some foreground contribution as well.  Roughly:
-        #
-        # log_total = logaddexp(log_fg_const + log_exposure_fg -
-        # log_exposure_bg, log_bg)
-        #
-        # So we first transform the MLE (as long as the MLE estimate is greater
-        # than the FG contribution; otherwise we set the Fisher components to
-        # zero, because the measured MLE is dominated by the foreground, and we
-        # have no constraint on the background.
-        F_total = fisher_log_bgs[j]
-        x0_total = mle_log_bgs[j]
-
-        x0 = Vector{Float64}(undef, n_spec)
-        gradient = Vector{Float64}(undef, n_spec)
-        F = Matrix{Float64}(undef, n_spec, n_spec)
-        for i in 1:n_spec
-            log_fg_contrib = log_fg_coeff_const[i] + log(fg_exposure[i,j]) - log(bg_exposure[i,j])
-
-            if x0_total[i] > log_fg_contrib
-                x0[i] = logdiffexp(x0_total[i], log_fg_contrib)
-                gradient[i] = exp(x0[i] - x0_total[i])
-            else
-                # Zero-out this part of the Fisher, run completely off the prior for this component.
-                x0[i] = 0.0
-                gradient[i] = 0.0
-            end
-        end
-
-        for k in 1:n_spec
-            for l in 1:n_spec
-                F[k,l] = F_total[k,l] * gradient[k] * gradient[l]
-            end
-        end
+        # The per-segment MLE and Fisher information were computed treating every count
+        # in the segment as background.  Since the only foreground is the pulsed part,
+        # which integrates to zero over the many rotations in a segment, the constant
+        # rate in the segment *is* the background, so they apply directly.
+        F = fisher_log_bgs[j]
+        x0 = mle_log_bgs[j]
 
         # An important matrix is S^{-1} = (F + Sigma^{-1}) = F + (L^T)^{-1}
         # L^{-1} = (L^{T})^{-1} (L^T F L + I) L^{-1} Or S = L (L^T F L + I)^{-1}
@@ -610,25 +513,73 @@ just the unconstraining transform of an already-known parameter draw.
         # expensive part of a full model evaluation; skipped entirely when linking_only,
         # since `r`/`ex_cts` only ever produce `@addlogprob!` terms, never feed any
         # `~`-statement (there are none left below this point anyway).
-        r = compute_r(fg_spectral_design_matrix, fg_coeff_const, fg_coeffs_cos, fg_coeffs_sin, cos_design_matrix, sin_design_matrix, bg_spectral_design_matrix, bg, event_segment_indices)
-        any(<=(0), r) && (Turing.@addlogprob! -Inf; return)
-        Turing.@addlogprob! sum(log.(r))
+        # Sum of log-rates over every event, in one fused pass (no per-event temporaries).
+        # With no constant foreground, positivity of the rate requires each segment's
+        # background to exceed the (ARF-scaled) pulsed swing at every event; a
+        # non-positive rate anywhere returns -Inf.
+        log_r_sum = rate_loglike(fg_spectral_design_matrix, fg_coeffs_cos, fg_coeffs_sin, cos_design_matrix, sin_design_matrix, bg_spectral_design_matrix, bg, event_segment_indices)
+        isfinite(log_r_sum) || (Turing.@addlogprob! -Inf; return)
+        Turing.@addlogprob! log_r_sum
 
-        ex_cts = dot(fg_coeff_const, fg_exposure_spec) + dot(bg, bg_exposure)
+        # The Fourier terms integrate to zero over the many rotations in each segment, so
+        # only the background contributes to the expected number of counts.
+        ex_cts = dot(bg, bg_exposure)
         Turing.@addlogprob! -ex_cts
     end
 
     return
 end
 
-function compute_r(fg_spectral_design_matrix, fg_coeff_const,
-                   fg_coeffs_cos, fg_coeffs_sin,
-                   cos_design_matrix, sin_design_matrix,
-                   bg_spectral_design_matrix, bg, event_segment_indices)
-    @tullio threads=false r[i] := fg_spectral_design_matrix[i,k] * fg_coeff_const[k] +
-                    fg_spectral_design_matrix[i,k] * fg_coeffs_cos[k,j] * cos_design_matrix[i,j] +
-                    fg_spectral_design_matrix[i,k] * fg_coeffs_sin[k,j] * sin_design_matrix[i,j] +
-                    bg_spectral_design_matrix[i,k] * bg[k, event_segment_indices[i]]
+"""
+    event_major(design_matrix, T=eltype(design_matrix))
+
+Convert an `(n_events, n)` design matrix (one row per event, as produced by
+`spectral_design_matrices` and `cos_sin_matrices`) to the `(n, n_events)` *event-major*
+layout that `spec_fourier_model` expects, with element type `T`.  In the event-major
+layout each event's values are contiguous in memory, which is what the fused per-event
+loop in `rate_loglike` needs.  The spectral design matrices are built from Float32
+ARF/RMF data, so storing them as `Float32` loses nothing and halves their memory
+traffic.
+"""
+event_major(design_matrix, T=eltype(design_matrix)) = Matrix{T}(permutedims(design_matrix))
+
+"""
+    rate_loglike(fg_spec, fg_coeffs_cos, fg_coeffs_sin, cos_dm, sin_dm, bg_spec, bg, event_segment_indices)
+
+Returns ``\\sum_i \\log r_i`` over all events, where the Poisson rate at event ``i`` (in
+segment ``s_i``) is
+
+``r_i = \\sum_k F_{ki} \\sum_j \\left( C_{kj} c_{ji} + S_{kj} s_{ji} \\right) + \\sum_k B_{ki} b_{k s_i}``,
+
+or `-Inf` if any ``r_i \\leq 0``.  All design matrices are event-major (`fg_spec`,
+`bg_spec`: `(n_spec, n_events)`; `cos_dm`, `sin_dm`: `(n_fourier, n_events)`; see
+`event_major`); `fg_coeffs_cos/sin` are `(n_spec, n_fourier)` and `bg` is
+`(n_spec, n_segments)`.
+
+This is a single fused pass with no per-event temporaries.  That matters for Enzyme's
+reverse mode, which would otherwise allocate (and shadow) several length-`n_events`
+arrays per gradient; here the backward pass needs only the per-event rate.  Accumulation
+is in (at least) Float64 regardless of the design matrices' element type.
+"""
+function rate_loglike(fg_spec, fg_coeffs_cos, fg_coeffs_sin, cos_dm, sin_dm, bg_spec, bg, event_segment_indices)
+    T = promote_type(eltype(fg_coeffs_cos), eltype(fg_coeffs_sin), eltype(bg), Float64)
+    n_spec = size(fg_spec, 1)
+    n_fourier = size(cos_dm, 1)
+    ll = zero(T)
+    @inbounds for i in axes(fg_spec, 2)
+        s = event_segment_indices[i]
+        r = zero(T)
+        for k in 1:n_spec
+            u = zero(T)
+            for j in 1:n_fourier
+                u += fg_coeffs_cos[k, j] * cos_dm[j, i] + fg_coeffs_sin[k, j] * sin_dm[j, i]
+            end
+            r += fg_spec[k, i] * u + bg_spec[k, i] * bg[k, s]
+        end
+        r > 0 || return T(-Inf)
+        ll += log(r)
+    end
+    return ll
 end
 
 """
@@ -748,7 +699,9 @@ function foreground_background_lightcurves_segment(trace, phases, segment_index,
     sm = DimArray(smm, (Dim{:phase}(phases), dims(p, :fourier)))
 
     fg_lightcurve_variable = dropdims(sum(@d(p.fg_coeffs_cos .* cm .+ p.fg_coeffs_sin .* sm), dims=:fourier), dims=:fourier)
-    fg_lightcurve = dropdims(sum(@d(fg_exposure .* (p.fg_coeff_const .+ fg_lightcurve_variable)), dims=:spec), dims=:spec)
+    # The foreground is the pulsed (phase-variable) part only; everything constant in
+    # phase is in the background.
+    fg_lightcurve = dropdims(sum(@d(fg_exposure .* fg_lightcurve_variable), dims=:spec), dims=:spec)
 
     bg_lightcurve_unsummed = @d bg_exposure .* p.bg[segment=At(analysis_segment_index)] .+ 0.0 .* cm[fourier=At(1)] # Add zero times a phase array to it has a phase dimension
     bg_lightcurve = dropdims(sum(bg_lightcurve_unsummed, dims=:spec), dims=:spec)

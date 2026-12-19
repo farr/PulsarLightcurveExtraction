@@ -27,29 +27,40 @@ the back of an envelope are marked **[estimate]**.*
 4. **Comparison with the current posterior** (`data/J0740_trace.nc`: 8 spectral
    B-splines, 4 harmonics, all 6342 GTIs, 3.99 Ms) **[this repo]**:
 
+   > **Correction (2026-12-19): pulsed amplitudes in this trace are 4× too large.**
+   > `compute_r` had a bug: Tullio summed the whole expression over the Fourier
+   > index, so the constant terms (bg and fg const) were multiplied by
+   > `n_fourier` in the per-event rate, though not in the expected counts. The
+   > likelihood is then exactly that of a correct model with the pulsed part
+   > divided by `n_fourier`. So every *pulsed amplitude* from that trace must be
+   > divided by 4. The pulsed rows below are corrected. Shape-only quantities are
+   > unaffected: the blackbody temperatures in Sec. 0b, `p_of_zero`, and the
+   > per-coefficient heatmap. The constant-foreground and background numbers are
+   > also unaffected. The bug is fixed in the pulsed-only model.
+
    | quantity (PI 25–300, 0.25–3 keV) | posterior median [16%, 84%] |
    |---|---|
    | total event rate | 0.937 c/s (3,738,805 events / 3.992 Ms) |
    | mean background (`bg`) rate | 0.700 [0.697, 0.703] c/s |
    | **constant foreground** count rate | **0.236 [0.233, 0.240] c/s** (25% of total) |
-   | pulsed count rate (mean of lightcurve above its minimum) | **0.048 [0.044, 0.052] c/s** (5.1% of total) |
-   | harmonic amplitudes, k = 1..4 (c/s) | 0.021, 0.031, 0.007, 0.003 |
-   | count-rate pulsed fraction (max−min)/(max+min) | 0.19 [0.18, 0.21] |
+   | pulsed count rate (mean of lightcurve above its minimum) | **≈ 0.012 [0.011, 0.013] c/s** (≈ 1.3% of total; raw trace value 0.048, ÷ 4) |
+   | harmonic amplitudes, k = 1..4 (c/s) | ≈ 0.005, 0.008, 0.002, 0.001 (raw ÷ 4) |
+   | count-rate modulation of the constant foreground, (max−min)/(max+min) | ≈ 0.05 (raw 0.19, ÷ 4 to first order) |
    | const-fg photon flux, 0.3–1.5 keV | 1.54e-4 ph cm⁻² s⁻¹ |
    | const-fg energy flux, 0.5–2 keV | 1.64e-13 erg cm⁻² s⁻¹ |
    | const-fg energy flux, 0.2–3.1 keV | 3.49e-13 erg cm⁻² s⁻¹ |
 
-   * The **pulsed** rate (about 5% of all counts) agrees in size with the
-     published *source* fraction (about 4–7%; Salmi+24, Sec. 3). A large part of the
-     star's emission is pulsed (two hot spots, nearly orthogonal geometry), so this
-     is the expected order of magnitude.
+   * The **pulsed** rate (about 1.3% of all counts) compared with the published
+     *source* fraction (about 4–7%; Salmi+24, Sec. 3, in PI [30,150)) suggests that
+     roughly 20–30% of the star's counts are pulsed, and the rest is unpulsed stellar
+     flux. That is plausible for a broad two-spot profile.
    * The **constant foreground is about 3–6× larger than the pulsar's
      phase-averaged count rate.** It is 25% of all counts, against a published
-     source fraction of 4–7% (Salmi+24). *Correction (2026-12-18): an earlier
-     version of this note said "4–20×", based on a stellar flux bound of about
-     1e-14 erg cm⁻² s⁻¹ that I set too low. The pulsed amplitude alone is several
-     ×1e-14.* Near the 0.5–0.7 keV bump the star may be a large fraction of the
-     mean (see Sec. 0b). The `fg_coeff_const` term is "everything that is
+     source fraction of 4–7% (Salmi+24), so the star is roughly 15–30% of the
+     constant foreground. *Correction (2026-12-18): an earlier version of this note
+     said "4–20×", based on a stellar flux bound set without reference to these
+     count fractions.* Near the 0.5–0.7 keV bump the star is a significant fraction
+     of the mean (see Sec. 0b). The `fg_coeff_const` term is "everything that is
      constant in time and passes through the X-ray concentrators":
      - **Diffuse sky background.** This is the main contributor. NICER's field of
        view has a radius of about 3.1′, an area of about 30 arcmin² ≈ 8e-3 deg².
@@ -76,10 +87,12 @@ the back of an envelope are marked **[estimate]**.*
      field-source component, constrained by XMM (as in Riley+21, Miller+21 and
      Salmi+24) or by the sky component of SCORPEON. The *pulsed* foreground has no
      such contamination, and that is where the method's gain is clearest.
-   * The notebook's "fractional variability" plot (about ±4%) normalises by the
+   * The notebook's "fractional variability" plot normalised by the
      constant-foreground *photon* flux, which is dominated by soft diffuse photons.
-     In count-rate units the modulation is about 19% (max−min)/(max+min) of the
-     constant foreground. Against the star alone it would be much larger.
+     After the ÷ 4 correction it shows about ±1%. In count-rate units the modulation
+     is about 5% (max−min)/(max+min) of the constant foreground. Against the star
+     alone it would be several times larger. That plot was removed with the
+     pulsed-only model.
 5. **The data set here is bigger than anything published.** It covers MET
    1.49e8–3.58e8, or **2018-09-21 to about 2025-05**, with 3.99 Ms in 6342 GTIs.
    For comparison: Riley+21/Miller+21 used 1.60 Ms (to 2020-04); Salmi+24/Dittmann+24
@@ -225,10 +238,12 @@ pulsed bump, so it is not purely stellar. The likely contributors are:
   emission is dominated by the O VII 0.57 keV and O VIII 0.65 keV lines;
 * **a soft tail of the CXB and the AGN.**
 
-At 0.6 keV the mean is about 1.4e-4 and √(F1² + F2²) is about 3.6e-5 (in E dN/dE,
-cts s⁻¹ cm⁻²). An unpulsed stellar component one to two times the pulsed amplitude
-would be about 25–50% of the mean at the bump. The bump therefore plausibly contains
-much of the star's unpulsed flux, on top of O VII/O VIII sky emission. The two can't
+At 0.6 keV the mean is about 1.4e-4 and √(F1² + F2²) is about 0.9e-5 (in E dN/dE,
+cts s⁻¹ cm⁻²; the plotted 3.6e-5 divided by 4, per the correction in Sec. 0). If
+about 20–30% of the star's counts are pulsed (Sec. 0), the unpulsed star is roughly
+3–4× the pulsed amplitude: about 20–25% of the mean at the bump. The bump therefore plausibly contains
+a significant (but minority) share of stellar unpulsed flux, on top of O VII/O VIII
+sky emission. The two can't
 be separated without a sky template or the XMM data (Sec. 0a, item 2). The O K-edge
 in the instrument response (0.54 keV) is nearby, so response systematics there are
 also possible.
@@ -398,7 +413,7 @@ Zenodo (linked from those papers). They would allow a like-for-like check of the
   unbinned Poisson likelihood in time, phase and PI, with a smooth spline spectrum
   and Fourier phase dependence. Salmi+24's harmonic content (two peaks 0.4–0.55
   cycles apart) needs at least the first 2–3 harmonics. The k = 2 amplitude here
-  (0.031 c/s) exceeds k = 1 (0.021 c/s), which matches a double-peaked profile with
+  (about 0.008 c/s after the ÷ 4 correction) exceeds k = 1 (about 0.005 c/s), which matches a double-peaked profile with
   near-half-cycle separation. The repo's own `p_of_zero` test finds k = 1, 2
   required and k = 3 marginal.
 * **The energy range is wider here (PI 25–300 vs. 30–123/150).** Above about 1.5 keV
