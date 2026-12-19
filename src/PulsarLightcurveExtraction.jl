@@ -584,8 +584,15 @@ just the unconstraining transform of an already-known parameter draw.
     end
     linking_only || (bg := exp.(log_bg))
 
-    dsigma_fg ~ truncated(Normal(0.0, 1.0), 0.0, Inf)
-    sigma_fg := fractional_variability * est_fg_rate * dsigma_fg
+    # One shrinkage scale per Fourier mode (automatic relevance determination over
+    # harmonics): strongly-detected modes (k = 1, 2) are not pulled toward zero by the
+    # weak, prior-dominated high-k modes, and vice versa.  The energy dependence within a
+    # mode remains white (iid across spectral basis elements).
+    dsigma_fg = Vector{Float64}(undef, n_fourier)
+    for k in 1:n_fourier
+        dsigma_fg[k] ~ truncated(Normal(0.0, 1.0), 0.0, Inf)
+    end
+    sigma_fg := fractional_variability * est_fg_rate .* dsigma_fg
 
     dfg_coeffs_cos = Matrix{Float64}(undef, n_spec, n_fourier)
     dfg_coeffs_sin = Matrix{Float64}(undef, n_spec, n_fourier)
@@ -595,8 +602,8 @@ just the unconstraining transform of an already-known parameter draw.
             dfg_coeffs_sin[i, j] ~ Normal(0, 1)
         end
     end
-    fg_coeffs_cos := sigma_fg * dfg_coeffs_cos
-    fg_coeffs_sin := sigma_fg * dfg_coeffs_sin
+    fg_coeffs_cos := dfg_coeffs_cos .* sigma_fg' # (n_spec, n_fourier) .* (1, n_fourier)
+    fg_coeffs_sin := dfg_coeffs_sin .* sigma_fg'
 
     if !linking_only
         # This per-event sum (over every photon in the dataset) is by far the most

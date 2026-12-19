@@ -411,7 +411,11 @@ elseif init_chain_path !== nothing
         sigma_log_bg=Array(init_post.sigma_log_bg[draw=di, chain=ci]),
         cholesky_corr_log_bg=Cholesky(Matrix(LowerTriangular(replace(Array(init_post[cholesky_L_sym][draw=di, chain=ci]), NaN => 0.0))), :L, 0),
         log_bg_raw=Array(init_post.log_bg_raw[draw=di, chain=ci]),
-        dsigma_fg=init_post.dsigma_fg[draw=di, chain=ci],
+        # Traces from before the per-Fourier-mode scale store a scalar dsigma_fg; spread it
+        # across all modes (which reproduces the same fg_coeffs) so they can still seed a run.
+        dsigma_fg=let x = init_post.dsigma_fg[draw=di, chain=ci]
+            x isa Number ? fill(x, n_fourier) : Array(x)
+        end,
         dfg_coeffs_cos=Array(init_post.dfg_coeffs_cos[draw=di, chain=ci]),
         dfg_coeffs_sin=Array(init_post.dfg_coeffs_sin[draw=di, chain=ci]),
     )
@@ -617,6 +621,8 @@ trace = from_mcmcchains(sampling_chains;
         :log_bg_raw => (:spec, :segment),
         :log_bg => (:spec, :segment),
         :bg => (:spec, :segment),
+        :dsigma_fg => (:fourier,),
+        :sigma_fg => (:fourier,),
         :dfg_coeffs_cos => (:spec, :fourier),
         :dfg_coeffs_sin => (:spec, :fourier),
         :fg_coeffs_cos => (:spec, :fourier),
