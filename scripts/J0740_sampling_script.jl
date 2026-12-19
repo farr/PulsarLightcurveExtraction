@@ -368,7 +368,7 @@ bg_spectral_design_matrix = event_major(bg_spectral_design_matrix, Float32)
 ## Set up the model
 # Identifies the model version and dimensions in checkpoint files (see run_chain).  Bump
 # `model` whenever the model's parameterization changes.
-checkpoint_signature = (model="pulsed-only-fg-v1", n_spec=n_spec, n_fourier=n_fourier, n_segments=n_segments, pi_min=pi_min, pi_max=pi_max)
+checkpoint_signature = (model="pulsed-only-fg-v2", n_spec=n_spec, n_fourier=n_fourier, n_segments=n_segments, pi_min=pi_min, pi_max=pi_max)
 model = PulsarLightcurveExtraction.spec_fourier_model(cm, sm, fg_spectral_design_matrix, bg_spectral_design_matrix, event_segment_indices, fg_exposure, bg_exposure, log_bg_mle, log_bg_fisher, fractional_variability)
 
 ## Set up the autodiff

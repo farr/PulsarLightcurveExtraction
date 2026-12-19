@@ -379,7 +379,7 @@ draw.
 
     mu_log_bg = Vector{Float64}(undef, n_spec)
     for i in eachindex(mu_log_bg)
-        mu_log_bg[i] ~ Normal(log_est_bg_rate, 4)
+        mu_log_bg[i] ~ Normal(log_est_bg_rate, 2)
     end
     mu_bg := exp.(mu_log_bg)
 
