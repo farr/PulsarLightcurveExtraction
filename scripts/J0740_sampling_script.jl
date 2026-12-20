@@ -316,45 +316,74 @@ end
 fg_exposure, bg_exposure = PulsarLightcurveExtraction.foreground_background_exposure(pi_min, pi_max, segment_start, segment_stop, arf_start, arf_stop, fg_spline_to_pi, bg_spline_to_pi)
 
 ## Find the MLE and Fisher for each segment
-const_bg_est = size(bg_spectral_design_matrix, 1) / sum(bg_exposure)
-mu_log_bg = log(const_bg_est)
-sigma_log_bg = 10.0 # Hard coded large uncertainty just to barely regularize the Fisher.
-
-log_bg_mle = Vector{Float64}[]
-log_bg_fisher = Matrix{Float64}[]
-@progress "Fisher estimation" for i in axes(bg_exposure, 2)
-    sel = event_segment_indices .== i
-    mle, fisher_raw = PulsarLightcurveExtraction.segment_bg_mle_and_information(bg_spectral_design_matrix[sel, :], bg_exposure[:, i], mu_log_bg, sigma_log_bg)
-
-    fisher = fisher_raw / (sigma_log_bg*sigma_log_bg) # Fisher is in the *raw* space, want it in the log_bg space
-
-    # Ensure positive-definitness of Fisher.
-    fisher = Symmetric(fisher)
-
-    # Check for NaN/Inf before eigvals (which throws an opaque ArgumentError).
-    if any(!isfinite, fisher)
-        n_nan = count(isnan, fisher)
-        n_inf = count(isinf, fisher)
-        @warn "Fisher matrix for segment $i (analysis index $(analysis_segment_inds[i])) contains non-finite entries" n_nan n_inf
-        @warn "fisher_raw for segment $i" fisher_raw
-        @warn "fisher (rescaled) for segment $i" fisher
-        @warn "MLE for segment $i" mle
-        @warn "bg_exposure[:, $i]" bg_exposure[:, i]
-        n_events = count(sel)
-        @warn "n_events in segment $i" n_events
-    end
-
-    λs = eigvals(fisher)
-    λ_min = sqrt(eps(Float64)) * maximum(abs.(λs))
-    if minimum(λs) < λ_min
-        shift = (λ_min - minimum(λs))
-        @info "Shifting FIM for segment $i by $(round(shift, sigdigits=3)) to ensure positive-definitness."
-        fisher = fisher + shift * I
-    end
-
-    push!(log_bg_mle, mle)
-    push!(log_bg_fisher, fisher)
+# These define the per-segment background reparameterization (log_bg_raw -> log_bg), so a
+# chain resumed from a checkpoint must see exactly the values it was adapted under.  When
+# checkpointing, they are therefore computed once and cached next to the checkpoint(s), in
+# `<checkpoint>.bg_fisher`, stamped with enough of the run's configuration (and a cheap
+# fingerprint of the data: events per segment) to refuse a cache from a different setup.
+# The checkpoints themselves are stamped with a digest of the cached values (see
+# `checkpoint_signature` below), so a cache that is deleted or replaced is caught too.
+bg_fisher_cache_path = checkpoint_path === nothing ? nothing : "$(checkpoint_path).bg_fisher"
+events_per_segment = zeros(Int, n_segments)
+for esi in event_segment_indices
+    events_per_segment[esi] += 1
 end
+bg_fisher_signature = (model="pulsed-only-fg-v2", n_spec=n_spec, n_segments=n_segments, pi_min=pi_min, pi_max=pi_max,
+                       e_min=e_min, e_max=e_max, spec_order=spec_order,
+                       analysis_segment_inds=analysis_segment_inds, events_per_segment=events_per_segment)
+
+if bg_fisher_cache_path !== nothing && isfile(bg_fisher_cache_path)
+    saved_bg_fisher_signature, log_bg_mle, log_bg_fisher = deserialize(bg_fisher_cache_path)
+    saved_bg_fisher_signature == bg_fisher_signature || error("Background MLE/Fisher cache $(bg_fisher_cache_path) was written for a different configuration or data set than this run; use a new --checkpoint path (or matching arguments).")
+    @info "Loaded per-segment background MLEs and Fisher matrices from $(bg_fisher_cache_path)"
+else
+    if bg_fisher_cache_path !== nothing && isfile(checkpoint_path * (n_chain == 1 ? "" : ".chain1"))
+        @warn "Checkpoint(s) found at $(checkpoint_path) but no background MLE/Fisher cache; recomputing it (the result may differ slightly from the one the checkpointed chains were adapted under)."
+    end
+    const_bg_est = size(bg_spectral_design_matrix, 1) / sum(bg_exposure)
+    mu_log_bg = log(const_bg_est)
+    sigma_log_bg = 10.0 # Hard coded large uncertainty just to barely regularize the Fisher.
+
+    log_bg_mle = Vector{Float64}[]
+    log_bg_fisher = Matrix{Float64}[]
+    @progress "Fisher estimation" for i in axes(bg_exposure, 2)
+        sel = event_segment_indices .== i
+        mle, fisher_raw = PulsarLightcurveExtraction.segment_bg_mle_and_information(bg_spectral_design_matrix[sel, :], bg_exposure[:, i], mu_log_bg, sigma_log_bg)
+
+        fisher = fisher_raw / (sigma_log_bg*sigma_log_bg) # Fisher is in the *raw* space, want it in the log_bg space
+
+        # Ensure positive-definitness of Fisher.
+        fisher = Symmetric(fisher)
+
+        # Check for NaN/Inf before eigvals (which throws an opaque ArgumentError).
+        if any(!isfinite, fisher)
+            n_nan = count(isnan, fisher)
+            n_inf = count(isinf, fisher)
+            @warn "Fisher matrix for segment $i (analysis index $(analysis_segment_inds[i])) contains non-finite entries" n_nan n_inf
+            @warn "fisher_raw for segment $i" fisher_raw
+            @warn "fisher (rescaled) for segment $i" fisher
+            @warn "MLE for segment $i" mle
+            @warn "bg_exposure[:, $i]" bg_exposure[:, i]
+            n_events = count(sel)
+            @warn "n_events in segment $i" n_events
+        end
+
+        λs = eigvals(fisher)
+        λ_min = sqrt(eps(Float64)) * maximum(abs.(λs))
+        if minimum(λs) < λ_min
+            shift = (λ_min - minimum(λs))
+            @info "Shifting FIM for segment $i by $(round(shift, sigdigits=3)) to ensure positive-definitness."
+            fisher = fisher + shift * I
+        end
+
+        push!(log_bg_mle, mle)
+        push!(log_bg_fisher, fisher)
+    end
+    if bg_fisher_cache_path !== nothing
+        atomic_serialize(bg_fisher_cache_path, (bg_fisher_signature, log_bg_mle, log_bg_fisher))
+        @info "Cached per-segment background MLEs and Fisher matrices to $(bg_fisher_cache_path)"
+    end
+end # bg_fisher cache
 
 ## Event-major design matrices for the model (one column per event; see
 ## PulsarLightcurveExtraction.event_major).  The spectral design matrices are built from
@@ -368,7 +397,15 @@ bg_spectral_design_matrix = event_major(bg_spectral_design_matrix, Float32)
 ## Set up the model
 # Identifies the model version and dimensions in checkpoint files (see run_chain).  Bump
 # `model` whenever the model's parameterization changes.
-checkpoint_signature = (model="pulsed-only-fg-v2", n_spec=n_spec, n_fourier=n_fourier, n_segments=n_segments, pi_min=pi_min, pi_max=pi_max)
+# `bg_fisher_digest` ties each checkpoint to the exact background reparameterization it
+# was adapted under (see the MLE/Fisher cache above).  It folds `hash` over every element
+# explicitly, because `hash` of a large array only samples some of its elements.
+bg_fisher_digest = foldl((h, x) -> hash(x, h), Iterators.flatten((Iterators.flatten(log_bg_mle), Iterators.flatten(log_bg_fisher))); init=hash(n_segments))
+# Every other argument that changes the posterior is included too, so a resume is refused
+# unless it targets exactly the same model and data as the original run.
+checkpoint_signature = (model="pulsed-only-fg-v2", n_spec=n_spec, n_fourier=n_fourier, n_segments=n_segments, pi_min=pi_min, pi_max=pi_max,
+                        bg_fisher_digest=bg_fisher_digest, fractional_variability=fractional_variability,
+                        e_min=e_min, e_max=e_max, spec_order=spec_order)
 model = PulsarLightcurveExtraction.spec_fourier_model(cm, sm, fg_spectral_design_matrix, bg_spectral_design_matrix, event_segment_indices, fg_exposure, bg_exposure, log_bg_mle, log_bg_fisher, fractional_variability)
 
 ## Set up the autodiff
@@ -671,4 +708,5 @@ if checkpoint_path !== nothing
     for p in checkpoint_paths
         rm(p; force=true)
     end
+    rm(bg_fisher_cache_path; force=true)
 end
