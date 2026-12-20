@@ -1,0 +1,13 @@
+name = "NSSurfaceMaps"
+uuid = "1cd44522-3892-4a6c-a28f-e29c4e7a8a31"
+version = "0.1.0"
+authors = ["Will M. Farr"]
+
+[deps]
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]
