@@ -37,6 +37,7 @@ export median_and_bands
 export foreground_background_lightcurves_segment
 export single_segment_bg_only_model
 export segment_bg_mle_and_information
+export bg_loglike_grad_hess, bg_regularized_mode, segment_bg_linearization
 export NUTSCustomBuffer
 
 raw"""
@@ -305,7 +306,7 @@ function phase_histogram_rates(phases, exposure_time)
 end
 
 raw"""
-    spec_fourier_model(cos_design_matrix, sin_design_matrix, fg_spectral_design_matrix, bg_spectral_design_matrix, event_segment_indices, fg_exposure, bg_exposure, mle_log_bgs, fisher_log_bgs, fractional_variability; linking_only=false)
+    spec_fourier_model(cos_design_matrix, sin_design_matrix, fg_spectral_design_matrix, bg_spectral_design_matrix, event_segment_indices, fg_exposure, bg_exposure, info_log_bgs, fisher_log_bgs, fractional_variability; linking_only=false)
 
 A spectral-photometric model for a pulsar's *pulsed* emission on top of a background
 that varies between observing segments.
@@ -338,13 +339,17 @@ log-rate sum is computed by `rate_loglike` in one fused pass.
   `LKJCholesky(2)` correlation.
 
 Because the Fourier terms integrate to zero over the many rotations in each segment, the
-expected count total is ``\sum_{is} B_{is} E^\mathrm{bg}_{is}`` (`bg_exposure`), and
-the per-segment MLE and Fisher information for the log background (`mle_log_bgs`,
-`fisher_log_bgs`, computed treating all counts in a segment as background) apply
-directly.  They are used only to *parameterize* the per-segment backgrounds
-(`log_bg = log_bg_hat + chol(S) * log_bg_raw`, combining the Fisher information and the
-population prior), not as an extra likelihood term.  The posterior is the exact unbinned
-Poisson likelihood.
+expected count total is ``\sum_{is} B_{is} E^\mathrm{bg}_{is}`` (`bg_exposure`), and a
+per-segment Gaussian approximation to the log-likelihood of the log background,
+computed treating all counts in a segment as background, applies directly.  It is given
+in information form, ``\log L_s(x) \approx -\frac{1}{2} x^T F_s x + h_s^T x`` (up to a
+constant), by `fisher_log_bgs` (``F_s``, positive semi-definite) and `info_log_bgs`
+(``h_s``); see `segment_bg_linearization`.  The information form is used because ``F_s``
+can be singular in directions the segment does not constrain, where the equivalent
+centre ``F_s^{-1} h_s`` does not exist.  The approximation is used only to
+*parameterize* the per-segment backgrounds (`log_bg = log_bg_hat + chol(S) *
+log_bg_raw`, combining it with the population prior), not as an extra likelihood term.
+The posterior is the exact unbinned Poisson likelihood.
 
 `fg_exposure` is used only to set the reference scale `est_fg_rate` of the pulsed
 coefficient prior.
@@ -359,7 +364,7 @@ useful for recovering just the unconstraining transform of an already-known para
 draw.
 """
 
-@model function spec_fourier_model(cos_design_matrix, sin_design_matrix, fg_spectral_design_matrix, bg_spectral_design_matrix, event_segment_indices, fg_exposure, bg_exposure, mle_log_bgs, fisher_log_bgs, fractional_variability; linking_only::Bool=false)
+@model function spec_fourier_model(cos_design_matrix, sin_design_matrix, fg_spectral_design_matrix, bg_spectral_design_matrix, event_segment_indices, fg_exposure, bg_exposure, info_log_bgs, fisher_log_bgs, fractional_variability; linking_only::Bool=false)
     # Design matrices are *event-major*: one column per event (see `event_major`).
     n_fourier, n_counts = size(cos_design_matrix)
     n_spec, n_seg = size(bg_exposure)
@@ -436,12 +441,13 @@ draw.
 
         linking_only && continue
 
-        # The per-segment MLE and Fisher information were computed treating every count
-        # in the segment as background.  Since the only foreground is the pulsed part,
-        # which integrates to zero over the many rotations in a segment, the constant
-        # rate in the segment *is* the background, so they apply directly.
+        # The per-segment Gaussian approximation to the log-likelihood, in information
+        # form (-1/2 x' F x + h' x), was computed treating every count in the segment as
+        # background.  Since the only foreground is the pulsed part, which integrates to
+        # zero over the many rotations in a segment, the constant rate in the segment
+        # *is* the background, so it applies directly.
         F = fisher_log_bgs[j]
-        x0 = mle_log_bgs[j]
+        h = info_log_bgs[j]
 
         # An important matrix is S^{-1} = (F + Sigma^{-1}) = F + (L^T)^{-1}
         # L^{-1} = (L^{T})^{-1} (L^T F L + I) L^{-1} Or S = L (L^T F L + I)^{-1}
@@ -469,26 +475,26 @@ draw.
 
         # We are approximating the log-posterior as
         #
-        # -1/2 ( (x - x0)' F (x - x0) + (x - mu)' Sigma^{-1} (x - mu) )
+        # -1/2 x' F x + h' x - 1/2 (x - mu)' Sigma^{-1} (x - mu)
         #
-        # Thus the max occurs at
+        # (h = F x0 if the likelihood approximation has a centre x0).  Thus the max
+        # occurs at
         #
-        # x_hat = (F + Sigma^{-1})^{-1} (F x0 + Sigma^{-1} mu)
+        # x_hat = (F + Sigma^{-1})^{-1} (h + Sigma^{-1} mu)
         #
-        # But we want to make sure to never materialize Sigma^{-1} for stability, and we would like to stay in the realm of so re-write as
+        # But we want to make sure to never materialize Sigma^{-1} for stability, so re-write as
         #
-        # x_hat = (F + Sigma^{-1})^{-1} Sigma^{-1} (Sigma F x0 + mu)
+        # x_hat = (F + Sigma^{-1})^{-1} Sigma^{-1} (Sigma h + mu)
         #
-        # x_hat = (L^T^{-1} (L^T F L + I) L^{-1})^{-1} L^T^{-1} L^{-1} (Sigma F x0 + mu)
+        # x_hat = (L^T^{-1} (L^T F L + I) L^{-1})^{-1} L^T^{-1} L^{-1} (Sigma h + mu)
         #
-        # x_hat = L (L^T F L + I)^{-1} L^{-1} (Sigma F x0 + mu)
+        # x_hat = L (L^T F L + I)^{-1} L^{-1} (Sigma h + mu)
         #
         # Or
         #
-        # x_hat = L H^{-1} L^{-1} (Sigma F x0 + mu)
-        ΣF = cov_log_bg * F
+        # x_hat = L H^{-1} L^{-1} (Sigma h + mu)
         L_lt = LowerTriangular(cholesky_cov_log_bg)
-        log_bg_hat = L_lt * (H_choleksy \ (L_lt \ (ΣF * x0 + mu_log_bg)))
+        log_bg_hat = L_lt * (H_choleksy \ (L_lt \ (cov_log_bg * h + mu_log_bg)))
 
         log_bg[:, j] := log_bg_hat + S_chol.L * log_bg_raw[:, j]
 
@@ -748,6 +754,87 @@ function segment_bg_mle_and_information(spectral_design_matrix, exposure, mu_log
     map_estimate = maximum_a_posteriori(model; initial_params = init_params)
 
     return map_estimate.params[@varname(log_bg)], StatsBase.informationmatrix(map_estimate)
+end
+
+"""
+    bg_loglike_grad_hess(x, spectral_design_matrix, exposure)
+
+Exact unbinned Poisson log-likelihood of a set of events under a background-only model
+with log basis coefficients `x` (`bg = exp.(x)`), `sum(log.(D * bg)) - dot(bg, exposure)`,
+together with its gradient and Hessian with respect to `x`.  `spectral_design_matrix`
+(`D`) is row-per-event.  Returns `(logL, gradient, Hessian)`.
+"""
+function bg_loglike_grad_hess(x, spectral_design_matrix, exposure)
+    b = exp.(x)
+    r = spectral_design_matrix * b
+    W = spectral_design_matrix ./ r          # W[e, k] = D[e, k] / r[e]
+    g = b .* (vec(sum(W, dims=1)) .- exposure)
+    Bm = W .* b'
+    H = Diagonal(g) - Bm' * Bm               # d^2/dx_k dx_l
+    return sum(log, r) - dot(b, exposure), g, Symmetric(Matrix(H))
+end
+
+"""
+    bg_regularized_mode(spectral_design_matrix, exposure, x_ref, tau; maxiter=1000, gtol=1e-6)
+
+Maximize `logL(x) - |x - x_ref|^2 / (2 tau^2)` (see `bg_loglike_grad_hess`), starting from
+`x_ref`, by Levenberg-Marquardt-damped Newton steps on the Hessian projected onto the
+positive-definite cone (the log-likelihood is not concave in `x` in general).
+Deterministic.  Returns `(x, converged)`.
+"""
+function bg_regularized_mode(spectral_design_matrix, exposure, x_ref, tau; maxiter=1000, gtol=1e-6)
+    tau2 = tau^2
+    # Names inside `objective` must differ from (or be declared `local` against) the
+    # enclosing function's `f, g, H`: a closure that assigns to an enclosing local
+    # overwrites it, which would clobber the current point's values with a rejected
+    # trial step's.
+    function objective(xt)
+        local ft, gt, Ht = bg_loglike_grad_hess(xt, spectral_design_matrix, exposure)
+        # A trial step can overflow exp(x); report it as -Inf so it is rejected (the
+        # NaN-laden Hessian would otherwise throw in `Symmetric - I`).
+        isfinite(ft) && all(isfinite, Ht) || return -Inf, gt, Ht
+        return ft - sum(abs2, xt .- x_ref) / (2tau2), gt .- (xt .- x_ref) ./ tau2, Ht - I / tau2
+    end
+    x = collect(float.(x_ref))
+    f, g, H = objective(x)
+    lambda = 1e-3
+    for _ in 1:maxiter
+        norm(g) < gtol && return x, true
+        ev = eigen(-H)
+        Hpd = ev.vectors * Diagonal(max.(ev.values, 1e-8)) * ev.vectors'
+        xn = x + (Hpd + lambda * I) \ g
+        fn, gn, Hn = objective(xn)
+        if isfinite(fn) && fn >= f
+            x, f, g, H = xn, fn, gn, Hn
+            lambda = max(lambda / 3, 1e-12)
+        else
+            lambda *= 5
+            lambda > 1e12 && break
+        end
+    end
+    return x, norm(g) < gtol
+end
+
+"""
+    segment_bg_linearization(spectral_design_matrix, exposure, x_ref, tau)
+
+Gaussian approximation, in information form, to one segment's background log-likelihood
+(see `bg_loglike_grad_hess`): `logL(x) ≈ const - 1/2 x' F x + h' x`.  It is taken at the
+mode `x_p` of the segment's likelihood under a weak prior `N(x_ref, tau^2 I)` (with
+`x_ref` a stacked fit to all segments), not at the segment's own MLE: where the basis is
+finer than a single segment can resolve, the likelihood has curved, nearly flat ridges,
+and its curvature at the MLE (which can sit anywhere along a ridge) says little about the
+curvature where the population puts the posterior.  `F` is the negative Hessian at `x_p`
+with negative eigenvalues set to zero, and `h = F x_p + gradient(x_p)`, so the
+approximation matches the log-likelihood's gradient and (projected) curvature at `x_p`.
+Returns `(F, h, x_p, converged)`.
+"""
+function segment_bg_linearization(spectral_design_matrix, exposure, x_ref, tau)
+    x_p, converged = bg_regularized_mode(spectral_design_matrix, exposure, x_ref, tau)
+    _, g, H = bg_loglike_grad_hess(x_p, spectral_design_matrix, exposure)
+    ev = eigen(-H)
+    F = Matrix(Symmetric(ev.vectors * Diagonal(max.(ev.values, 0.0)) * ev.vectors'))
+    return F, F * x_p + g, x_p, converged
 end
 
 # Passing a DiagEuclideanMetric instance to NUTS sets the initial M⁻¹ = metric_diag
