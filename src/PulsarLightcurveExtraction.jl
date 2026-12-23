@@ -215,8 +215,13 @@ function spectral_design_matrices(times, event_pi, fg_spline_basis, bg_spline_ba
         segment_bin = searchsortedfirst(spec_starts, times[i]) - 1
         @assert times[i] >= spec_starts[segment_bin] && times[i] <= spec_ends[segment_bin] "Event time does not fall within any segment bin."
 
-        fg_design_matrix[i, :] .= fg_spline_basis[event_pi[i], :, segment_bin]
-        bg_design_matrix[i, :] .= bg_spline_basis[event_pi[i], :, segment_bin]
+        # PI channels are numbered from 0 (NICER: 0-1500), but the response rows are
+        # 1-based Julia indices: row r of the RMF (and so of the spline bases) is PI
+        # channel r - 1.  (Checked against the RMF: the 1.000-1.005 keV bin peaks at row
+        # 101, i.e. PI 100.)  Indexing by `event_pi[i]` directly would use the response
+        # of the channel one below, a 10 eV gain offset.
+        fg_design_matrix[i, :] .= fg_spline_basis[event_pi[i] + 1, :, segment_bin]
+        bg_design_matrix[i, :] .= bg_spline_basis[event_pi[i] + 1, :, segment_bin]
     end
 
     return (fg_design_matrix, bg_design_matrix)
@@ -239,8 +244,12 @@ function foreground_background_exposure(pi_min, pi_max, segment_starts, segment_
     fg_exposure = zeros(Float64, n_spec, n_segments)
     bg_exposure = zeros(Float64, n_spec, n_segments)
 
-    summed_fg_basis = dropdims(sum(fg_spline_basis[pi_min:pi_max, :, :], dims=1), dims=1)
-    summed_bg_basis = dropdims(sum(bg_spline_basis[pi_min:pi_max, :, :], dims=1), dims=1)
+    # Row r of the spline bases is PI channel r - 1 (PI is 0-based; see
+    # `spectral_design_matrices`), so PI channels pi_min:pi_max are rows
+    # (pi_min+1):(pi_max+1).
+    pi_rows = (pi_min + 1):(pi_max + 1)
+    summed_fg_basis = dropdims(sum(fg_spline_basis[pi_rows, :, :], dims=1), dims=1)
+    summed_bg_basis = dropdims(sum(bg_spline_basis[pi_rows, :, :], dims=1), dims=1)
 
     for i in 1:n_segments
         segment_start = segment_starts[i]

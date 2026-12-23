@@ -328,7 +328,7 @@ events_per_segment = zeros(Int, n_segments)
 for esi in event_segment_indices
     events_per_segment[esi] += 1
 end
-bg_fisher_signature = (model="pulsed-only-fg-v2", n_spec=n_spec, n_segments=n_segments, pi_min=pi_min, pi_max=pi_max,
+bg_fisher_signature = (model="pulsed-only-fg-v3", n_spec=n_spec, n_segments=n_segments, pi_min=pi_min, pi_max=pi_max,
                        e_min=e_min, e_max=e_max, spec_order=spec_order,
                        analysis_segment_inds=analysis_segment_inds, events_per_segment=events_per_segment)
 
@@ -403,7 +403,7 @@ bg_spectral_design_matrix = event_major(bg_spectral_design_matrix, Float32)
 bg_fisher_digest = foldl((h, x) -> hash(x, h), Iterators.flatten((Iterators.flatten(log_bg_mle), Iterators.flatten(log_bg_fisher))); init=hash(n_segments))
 # Every other argument that changes the posterior is included too, so a resume is refused
 # unless it targets exactly the same model and data as the original run.
-checkpoint_signature = (model="pulsed-only-fg-v2", n_spec=n_spec, n_fourier=n_fourier, n_segments=n_segments, pi_min=pi_min, pi_max=pi_max,
+checkpoint_signature = (model="pulsed-only-fg-v3", n_spec=n_spec, n_fourier=n_fourier, n_segments=n_segments, pi_min=pi_min, pi_max=pi_max,
                         bg_fisher_digest=bg_fisher_digest, fractional_variability=fractional_variability,
                         e_min=e_min, e_max=e_max, spec_order=spec_order)
 model = PulsarLightcurveExtraction.spec_fourier_model(cm, sm, fg_spectral_design_matrix, bg_spectral_design_matrix, event_segment_indices, fg_exposure, bg_exposure, log_bg_mle, log_bg_fisher, fractional_variability)
