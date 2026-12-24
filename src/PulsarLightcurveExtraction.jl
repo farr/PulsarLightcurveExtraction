@@ -20,7 +20,7 @@ using Turing
 export logdiffexp
 export PI_TO_KEV
 export cos_sin_matrices
-export construct_bspline_basis
+export construct_bspline_basis, detector_fwhm, resolution_floor_knots
 export construct_spline_spectral_bases
 export segment_indices
 export background_estimate
@@ -86,18 +86,87 @@ function cos_sin_matrices(phases, n_fourier)
 end
 
 """
-    construct_bspline_basis(e_min, e_max, n_spec, spec_order)
+    construct_bspline_basis(e_min, e_max, n_spec, spec_order; knots=nothing)
 
 Returns the B-spline basis object with the given energy limits, number of basis
-elements, and order.  The knots are placed logarithmically in energy.
+elements, and order.  By default the knots are placed logarithmically in energy;
+pass `knots` (e.g. from [`resolution_floor_knots`](@ref)) to use explicit
+breakpoints instead (they must run from `e_min` to `e_max`, and there must be
+`n_spec - spec_order + 2` of them).
 """
-function construct_bspline_basis(e_min, e_max, n_spec, spec_order)
-    knots = exp.(range(log(e_min), log(e_max), length=n_spec-2))
-    return BSplineBasis(BSplineOrder(spec_order), knots)
+function construct_bspline_basis(e_min, e_max, n_spec, spec_order; knots=nothing)
+    n_knots = n_spec - spec_order + 2
+    if knots === nothing
+        knots = exp.(range(log(e_min), log(e_max), length=n_knots))
+    else
+        @assert length(knots) == n_knots "Need $(n_knots) knots for $(n_spec) order-$(spec_order) B-splines; got $(length(knots))."
+        @assert first(knots) ≈ e_min && last(knots) ≈ e_max && issorted(knots) "Knots must increase from e_min to e_max."
+    end
+    # Copy: BSplineBasis pads the knot vector (repeated end knots) in place.
+    return BSplineBasis(BSplineOrder(spec_order), collect(Float64, knots))
 end
 
 """
-    construct_spline_spectral_bases(e_min, e_max, n_spec, spec_order, e_low, e_high, arf_response, rmf_response)
+    detector_fwhm(e_low, e_high, rmf_response; e_fit=(0.12, 3.6))
+
+Fit the detector energy resolution as a function of energy from the RMF: the FWHM
+(in keV) of the redistribution profile of each input-energy bin is measured from
+the time-averaged RMF (rows are PI channels, `PI_TO_KEV` wide) and
+`FWHM(E)^2 = a + b E` (noise plus Fano-like term) is fit over `e_fit`.  Returns
+a function `E -> FWHM(E)`.
+"""
+function detector_fwhm(e_low, e_high, rmf_response; e_fit=(0.12, 3.6))
+    egs = 0.5 .* (e_low .+ e_high)
+    rmf_mean = ndims(rmf_response) == 3 ? dropdims(sum(rmf_response, dims=3), dims=3) ./ size(rmf_response, 3) : rmf_response
+    function fwhm(col)
+        m, i = findmax(col); h = m / 2
+        l = i; while l > 1 && col[l-1] > h; l -= 1; end
+        r = i; while r < length(col) && col[r+1] > h; r += 1; end
+        lo = l > 1 ? (l - 1) + (h - col[l-1]) / (col[l] - col[l-1]) : l   # linearly interpolated half-max crossings
+        hi = r < length(col) ? r + (col[r] - h) / (col[r] - col[r+1]) : r
+        return PI_TO_KEV * (hi - lo)
+    end
+    sel = findall(e -> e_fit[1] <= e <= e_fit[2], egs)
+    w = [fwhm(rmf_mean[:, i]) for i in sel]
+    ab = hcat(ones(length(sel)), egs[sel]) \ (w .^ 2)
+    return E -> sqrt(ab[1] + ab[2] * E)
+end
+
+"""
+    resolution_floor_knots(e_min, e_max, n_knots, k_fwhm, fwhm)
+
+Spline knots from `e_min` to `e_max` whose spacing is `max(c E, k_fwhm * fwhm(E))`:
+constant fractional (logarithmic) spacing, except that knots are never closer than
+`k_fwhm` detector resolution elements.  `c` is chosen so that exactly `n_knots`
+knots span the range; `fwhm` is e.g. `detector_fwhm(...)`.
+
+Why: B-spline coefficients for the incident spectrum that are closer together than
+the detector can resolve have nearly identical folded responses, so a segment's
+data constrain only their sum.  With log-parameterized coefficients that produces
+knees and secondary modes in the per-segment background posterior (one function
+taking over its neighbour's flux), which the Gaussian (Fisher) reparameterization
+cannot follow.  Log-spaced knots from 0.2 keV are ~1 FWHM apart at the low end;
+`k_fwhm = 2` removes the effect in offline checks on J0740.
+"""
+function resolution_floor_knots(e_min, e_max, n_knots, k_fwhm, fwhm)
+    eg = range(e_min, e_max, length=20001)
+    floor_spacing = k_fwhm .* fwhm.(eg)
+    # u(E) = ∫ dE / spacing(E); knots are equally spaced in u.
+    u(c) = cumsum(vcat(0.0, diff(eg) ./ max.(c .* eg[1:end-1], floor_spacing[1:end-1])))
+    u(0.0)[end] >= n_knots - 1 || error("Only $(floor(Int, u(0.0)[end]) + 1) knots fit between $(e_min) and $(e_max) keV at $(k_fwhm) FWHM spacing; use fewer spectral components or a smaller k_fwhm.")
+    lo, hi = 1e-8, 10.0   # u(c)[end] decreases with c
+    for _ in 1:200
+        c = sqrt(lo * hi)
+        u(c)[end] > n_knots - 1 ? (lo = c) : (hi = c)
+    end
+    uu = u(lo)
+    knots = [eg[clamp(searchsortedfirst(uu, t), 1, length(eg))] for t in range(0, uu[end], length=n_knots)]
+    knots[1] = e_min; knots[end] = e_max
+    return knots
+end
+
+"""
+    construct_spline_spectral_bases(e_min, e_max, n_spec, spec_order, e_low, e_high, arf_response, rmf_response; knots=nothing)
 
 Constructs spline bases for spectral modeling given energy bounds, number of
 spectral bins, spline order, and instrument responses (ARF and RMF).  Returns
@@ -113,10 +182,10 @@ keV to expected counts per second in each PI bin.  The latter is used to model
 the background spectrum, which need not respond to the effective area because it
 need not follow the optical path of the foreground photons.
 """
-function construct_spline_spectral_bases(e_min, e_max, n_spec, spec_order, e_low, e_high, arf_response, rmf_response)
+function construct_spline_spectral_bases(e_min, e_max, n_spec, spec_order, e_low, e_high, arf_response, rmf_response; knots=nothing)
     egs = 0.5 .* (e_low .+ e_high)
-    
-    basis = construct_bspline_basis(e_min, e_max, n_spec, spec_order)
+
+    basis = construct_bspline_basis(e_min, e_max, n_spec, spec_order; knots=knots)
 
     spline_to_energy = zeros(Float32, length(egs), length(basis))
     for (i, e) in enumerate(egs)

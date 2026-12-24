@@ -20,13 +20,17 @@ let s = ArgParseSettings(description="Sample the J0740 pulsar lightcurve model."
             arg_type = Float64
             default = 0.1
         "--e-min"
-            help = "Minimum energy (keV)"
+            help = "Minimum energy (keV) of the spline spectral bases (default 0.15, below the PI threshold so that low-energy photons redistributed up into the band are modelled)"
             arg_type = Float64
-            default = 0.2
+            default = 0.15
         "--e-max"
             help = "Maximum energy (keV)"
             arg_type = Float64
             default = 3.1
+        "--knot-fwhm"
+            help = "Minimum spline knot spacing in detector FWHM; knots are log-spaced except never closer than this (see PulsarLightcurveExtraction.resolution_floor_knots).  0 gives purely log-spaced knots (the old behaviour)."
+            arg_type = Float64
+            default = 2.0
         "--spec-order"
             help = "Order of the splines in the spectral model (default: 4, i.e. cubic splines, with continuous second derivatives)"
             arg_type = Int
@@ -105,6 +109,7 @@ fractional_variability = parsed_args["fractional-variability"]
 e_min = parsed_args["e-min"]
 e_max = parsed_args["e-max"]
 spec_order = parsed_args["spec-order"]
+knot_fwhm = parsed_args["knot-fwhm"]
 pi_min = parsed_args["pi-min"]
 pi_max = parsed_args["pi-max"]
 n_chain = parsed_args["n-chain"]
@@ -276,7 +281,18 @@ cm, sm = PulsarLightcurveExtraction.cos_sin_matrices(event_phase, n_fourier)
 
 event_segment_indices = PulsarLightcurveExtraction.segment_indices(event_time, segment_start, segment_stop);
 
-fg_spline_to_pi, bg_spline_to_pi = PulsarLightcurveExtraction.construct_spline_spectral_bases(e_min, e_max, n_spec, spec_order, arf_e_low, arf_e_high, arf_response, rmf_response)
+# Spline knots: log-spaced, but never closer than `knot_fwhm` detector resolution elements
+# (FWHM fit from the RMF).  Closer knots give near-identical folded responses, and the
+# per-segment background posterior then has knees / secondary modes in log-coefficient
+# space (one basis function taking over its neighbour's flux) that the sampler can't follow.
+n_knots = n_spec - spec_order + 2
+spline_knots = if knot_fwhm > 0
+    PulsarLightcurveExtraction.resolution_floor_knots(e_min, e_max, n_knots, knot_fwhm, PulsarLightcurveExtraction.detector_fwhm(rmf_e_low, rmf_e_high, rmf_response))
+else
+    collect(exp.(range(log(e_min), log(e_max), length=n_knots)))
+end
+@info "Spline knots (keV)" round.(spline_knots, digits=3)
+fg_spline_to_pi, bg_spline_to_pi = PulsarLightcurveExtraction.construct_spline_spectral_bases(e_min, e_max, n_spec, spec_order, arf_e_low, arf_e_high, arf_response, rmf_response; knots=spline_knots)
 fg_spectral_design_matrix, bg_spectral_design_matrix = PulsarLightcurveExtraction.spectral_design_matrices(event_time, event_pi, fg_spline_to_pi, bg_spline_to_pi, rmf_start, rmf_stop)
 
 ## Cut down the samples, if necessary
@@ -321,9 +337,9 @@ fg_exposure, bg_exposure = PulsarLightcurveExtraction.foreground_background_expo
 # the model combines with the population prior to parameterize that segment's background
 # (log_bg_raw -> log_bg).  The approximation is taken not at the segment's own MLE but at
 # its mode under a weak prior N(log_bg_stacked, bg_linearization_tau^2 I) centred on a
-# stacked fit to all segments: at the low-energy end the spline basis is finer than a
-# single segment can resolve (adjacent knots are ~1 detector FWHM apart there), so a
-# segment's likelihood has curved, nearly flat ridges.  Its MLE can then sit at the
+# stacked fit to all segments: adjacent spline functions overlap after the RMF, so a
+# segment's likelihood can have curved, nearly flat ridges (badly so with the old
+# log-spaced knots, ~1 detector FWHM apart at the low end; see --knot-fwhm).  Its MLE can then sit at the
 # opposite end of a ridge from where the population puts the posterior, with a
 # curvature there that is wildly wrong (this made ~20% of the per-segment raw
 # coordinates in the 1000-segment run 10-200x too wide).  The stacked fit uses only these
@@ -342,8 +358,8 @@ events_per_segment = zeros(Int, n_segments)
 for esi in event_segment_indices
     events_per_segment[esi] += 1
 end
-bg_fisher_signature = (model="pulsed-only-fg-v4", n_spec=n_spec, n_segments=n_segments, pi_min=pi_min, pi_max=pi_max,
-                       e_min=e_min, e_max=e_max, spec_order=spec_order, bg_linearization_tau=bg_linearization_tau,
+bg_fisher_signature = (model="pulsed-only-fg-v5", n_spec=n_spec, n_segments=n_segments, pi_min=pi_min, pi_max=pi_max,
+                       e_min=e_min, e_max=e_max, spec_order=spec_order, spline_knots=spline_knots, bg_linearization_tau=bg_linearization_tau,
                        analysis_segment_inds=analysis_segment_inds, events_per_segment=events_per_segment)
 
 if bg_fisher_cache_path !== nothing && isfile(bg_fisher_cache_path)
@@ -405,9 +421,9 @@ bg_spectral_design_matrix = event_major(bg_spectral_design_matrix, Float32)
 bg_fisher_digest = foldl((h, x) -> hash(x, h), Iterators.flatten((Iterators.flatten(log_bg_info), Iterators.flatten(log_bg_fisher))); init=hash(n_segments))
 # Every other argument that changes the posterior is included too, so a resume is refused
 # unless it targets exactly the same model and data as the original run.
-checkpoint_signature = (model="pulsed-only-fg-v4", n_spec=n_spec, n_fourier=n_fourier, n_segments=n_segments, pi_min=pi_min, pi_max=pi_max,
+checkpoint_signature = (model="pulsed-only-fg-v5", n_spec=n_spec, n_fourier=n_fourier, n_segments=n_segments, pi_min=pi_min, pi_max=pi_max,
                         bg_fisher_digest=bg_fisher_digest, fractional_variability=fractional_variability,
-                        e_min=e_min, e_max=e_max, spec_order=spec_order)
+                        e_min=e_min, e_max=e_max, spec_order=spec_order, spline_knots=spline_knots)
 model = PulsarLightcurveExtraction.spec_fourier_model(cm, sm, fg_spectral_design_matrix, bg_spectral_design_matrix, event_segment_indices, fg_exposure, bg_exposure, log_bg_info, log_bg_fisher, fractional_variability)
 
 ## Set up the autodiff
@@ -690,12 +706,15 @@ trace = from_mcmcchains(sampling_chains;
         :dfg_coeffs_cos => (:spec, :fourier),
         :dfg_coeffs_sin => (:spec, :fourier),
         :fg_coeffs_cos => (:spec, :fourier),
-        :fg_coeffs_sin => (:spec, :fourier)),
+        :fg_coeffs_sin => (:spec, :fourier),
+        :spline_knots => (:knot,)),
     coords=Dict(
         :fourier => 1:n_fourier,
         :segment => analysis_segment_inds,
         :spec => 1:n_spec,
-        :spec2 => 1:n_spec))
+        :spec2 => 1:n_spec,
+        :knot => 1:length(spline_knots)),
+    constant_data=(spline_knots=spline_knots,))
 
 ## Check minimum ESS (sampling draws only):
 println("Minimum ESS: ", minimum(ess(trace)))
