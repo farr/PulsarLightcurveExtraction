@@ -840,7 +840,9 @@ function bg_loglike_grad_hess(x, spectral_design_matrix, exposure)
     g = b .* (vec(sum(W, dims=1)) .- exposure)
     Bm = W .* b'
     H = Diagonal(g) - Bm' * Bm               # d^2/dx_k dx_l
-    return sum(log, r) - dot(b, exposure), g, Symmetric(Matrix(H))
+    # `init`: some segments have no events in the PI band (the full data set has a few),
+    # and the log-likelihood is then just the exposure term.
+    return sum(log, r; init=zero(eltype(r))) - dot(b, exposure), g, Symmetric(Matrix(H))
 end
 
 """
